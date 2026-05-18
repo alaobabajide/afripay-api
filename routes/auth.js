@@ -72,6 +72,20 @@ router.post('/verify-otp', async (req, res) => {
   }
 });
 
+// POST /api/auth/check-phone  — tells client whether account exists
+router.post('/check-phone', async (req, res) => {
+  try {
+    const { phone } = req.body;
+    if (!phone) return res.status(400).json({ error: 'Phone required' });
+    const cleaned = phone.replace(/\D/g, '');
+    const { rows } = await pool.query(`SELECT id FROM users WHERE phone = $1`, [cleaned]);
+    res.json({ exists: rows.length > 0 });
+  } catch (e) {
+    console.error('/check-phone error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // POST /api/auth/setup
 router.post('/setup', async (req, res) => {
   try {
