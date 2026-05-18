@@ -14,115 +14,140 @@ function generateAccountNumber() {
 
 // POST /api/auth/send-otp
 router.post('/send-otp', async (req, res) => {
-  const { phone } = req.body;
-  if (!phone) return res.status(400).json({ error: 'Phone number required' });
+  try {
+    const { phone } = req.body;
+    if (!phone) return res.status(400).json({ error: 'Phone number required' });
 
-  const cleaned = phone.replace(/\D/g, '');
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const cleaned = phone.replace(/\D/g, '');
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-  await pool.query(
-    `INSERT INTO otp_codes (id, phone, code, expires_at)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (phone) DO UPDATE SET code = $3, expires_at = $4, used = false`,
-    [uuid(), cleaned, code, expiresAt]
-  );
+    await pool.query(
+      `INSERT INTO otp_codes (phone, code, expires_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (phone) DO UPDATE SET code = $2, expires_at = $3, used = false`,
+      [cleaned, code, expiresAt]
+    );
 
-  // In production this would send via Termii/Africa's Talking
-  // Returning code in response for development/testing
-  res.json({ message: 'OTP sent', otp: code, phone: cleaned });
+    // In production this would send via Termii/Africa's Talking
+    // Returning code in response for development/testing
+    res.json({ message: 'OTP sent', otp: code, phone: cleaned });
+  } catch (e) {
+    console.error('/send-otp error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // POST /api/auth/verify-otp
 router.post('/verify-otp', async (req, res) => {
-  const { phone, code } = req.body;
-  if (!phone || !code) return res.status(400).json({ error: 'Phone and code required' });
+  try {
+    const { phone, code } = req.body;
+    if (!phone || !code) return res.status(400).json({ error: 'Phone and code required' });
 
-  const cleaned = phone.replace(/\D/g, '');
-  const { rows } = await pool.query(
-    `SELECT * FROM otp_codes WHERE phone = $1 AND code = $2 AND used = false AND expires_at > NOW()`,
-    [cleaned, code]
-  );
+    const cleaned = phone.replace(/\D/g, '');
+    const { rows } = await pool.query(
+      `SELECT * FROM otp_codes WHERE phone = $1 AND code = $2 AND used = false AND expires_at > NOW()`,
+      [cleaned, code]
+    );
 
-  if (!rows.length) return res.status(400).json({ error: 'Invalid or expired OTP' });
+    if (!rows.length) return res.status(400).json({ error: 'Invalid or expired OTP' });
 
-  await pool.query(`UPDATE otp_codes SET used = true WHERE phone = $1`, [cleaned]);
+    await pool.query(`UPDATE otp_codes SET used = true WHERE phone = $1`, [cleaned]);
 
-  const { rows: users } = await pool.query(`SELECT * FROM users WHERE phone = $1`, [cleaned]);
-  const existing = users[0];
+    const { rows: users } = await pool.query(`SELECT * FROM users WHERE phone = $1`, [cleaned]);
+    const existing = users[0];
 
-  if (existing) {
-    return res.json({
-      token: sign({ id: existing.id, phone: existing.phone }),
-      user: sanitize(existing),
-      isNewUser: false,
-    });
+    if (existing) {
+      return res.json({
+        token: sign({ id: existing.id, phone: existing.phone }),
+        user: sanitize(existing),
+        isNewUser: false,
+      });
+    }
+
+    res.json({ phone: cleaned, isNewUser: true, message: 'OTP verified — proceed to setup' });
+  } catch (e) {
+    console.error('/verify-otp error:', e.message);
+    res.status(500).json({ error: e.message });
   }
-
-  res.json({ phone: cleaned, isNewUser: true, message: 'OTP verified — proceed to setup' });
 });
 
 // POST /api/auth/setup
 router.post('/setup', async (req, res) => {
-  const { phone, name, username, pin } = req.body;
-  if (!phone || !name || !username || !pin) {
-    return res.status(400).json({ error: 'phone, name, username and pin are required' });
+  try {
+    const { phone, name, username, pin } = req.body;
+    if (!phone || !name || !username || !pin) {
+      return res.status(400).json({ error: 'phone, name, username and pin are required' });
+    }
+
+    const cleaned = phone.replace(/\D/g, '');
+
+    const { rows: existing } = await pool.query(
+      `SELECT id FROM users WHERE username = $1`, [username.toLowerCase()]
+    );
+    if (existing.length) return res.status(400).json({ error: 'Username already taken' });
+
+    const pinHash = await bcrypt.hash(pin, 10);
+    const accountNumber = generateAccountNumber();
+
+    const { rows } = await pool.query(
+      `INSERT INTO users (id, phone, name, username, pin_hash, account_number, balance, kyc_tier)
+       VALUES ($1, $2, $3, $4, $5, $6, 0, 'Tier 1')
+       RETURNING *`,
+      [uuid(), cleaned, name.trim(), username.toLowerCase().trim(), pinHash, accountNumber]
+    );
+
+    const user = rows[0];
+    res.json({ token: sign({ id: user.id, phone: user.phone }), user: sanitize(user) });
+  } catch (e) {
+    console.error('/setup error:', e.message);
+    res.status(500).json({ error: e.message });
   }
-
-  const cleaned = phone.replace(/\D/g, '');
-
-  const { rows: existing } = await pool.query(
-    `SELECT id FROM users WHERE username = $1`, [username.toLowerCase()]
-  );
-  if (existing.length) return res.status(400).json({ error: 'Username already taken' });
-
-  const pinHash = await bcrypt.hash(pin, 10);
-  const accountNumber = generateAccountNumber();
-
-  const { rows } = await pool.query(
-    `INSERT INTO users (id, phone, name, username, pin_hash, account_number, balance, kyc_tier)
-     VALUES ($1, $2, $3, $4, $5, $6, 0, 'Tier 1')
-     RETURNING *`,
-    [uuid(), cleaned, name.trim(), username.toLowerCase().trim(), pinHash, accountNumber]
-  );
-
-  const user = rows[0];
-  res.json({ token: sign({ id: user.id, phone: user.phone }), user: sanitize(user) });
 });
 
 // POST /api/auth/login  (PIN login for returning users)
 router.post('/login', async (req, res) => {
-  const { phone, pin } = req.body;
-  if (!phone || !pin) return res.status(400).json({ error: 'Phone and PIN required' });
+  try {
+    const { phone, pin } = req.body;
+    if (!phone || !pin) return res.status(400).json({ error: 'Phone and PIN required' });
 
-  const { rows } = await pool.query(`SELECT * FROM users WHERE phone = $1`, [phone.replace(/\D/g, '')]);
-  if (!rows.length) return res.status(404).json({ error: 'User not found' });
+    const { rows } = await pool.query(`SELECT * FROM users WHERE phone = $1`, [phone.replace(/\D/g, '')]);
+    if (!rows.length) return res.status(404).json({ error: 'User not found' });
 
-  const user = rows[0];
-  if (!user.is_active) return res.status(403).json({ error: 'Account suspended' });
+    const user = rows[0];
+    if (!user.is_active) return res.status(403).json({ error: 'Account suspended' });
 
-  const ok = await bcrypt.compare(pin, user.pin_hash);
-  if (!ok) return res.status(401).json({ error: 'Incorrect PIN' });
+    const ok = await bcrypt.compare(pin, user.pin_hash);
+    if (!ok) return res.status(401).json({ error: 'Incorrect PIN' });
 
-  res.json({ token: sign({ id: user.id, phone: user.phone }), user: sanitize(user) });
+    res.json({ token: sign({ id: user.id, phone: user.phone }), user: sanitize(user) });
+  } catch (e) {
+    console.error('/login error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // POST /api/auth/admin-login
 router.post('/admin-login', async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+  try {
+    const { email, password } = req.body;
+    if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
 
-  const { rows } = await pool.query(`SELECT * FROM admin_users WHERE email = $1`, [email.toLowerCase()]);
-  if (!rows.length) return res.status(401).json({ error: 'Invalid credentials' });
+    const { rows } = await pool.query(`SELECT * FROM admin_users WHERE email = $1`, [email.toLowerCase()]);
+    if (!rows.length) return res.status(401).json({ error: 'Invalid credentials' });
 
-  const admin = rows[0];
-  const ok = await bcrypt.compare(password, admin.password_hash);
-  if (!ok) return res.status(401).json({ error: 'Invalid credentials' });
+    const admin = rows[0];
+    const ok = await bcrypt.compare(password, admin.password_hash);
+    if (!ok) return res.status(401).json({ error: 'Invalid credentials' });
 
-  res.json({
-    token: sign({ id: admin.id, email: admin.email, isAdmin: true, role: admin.role }),
-    admin: { id: admin.id, email: admin.email, full_name: admin.full_name, role: admin.role },
-  });
+    res.json({
+      token: sign({ id: admin.id, email: admin.email, isAdmin: true, role: admin.role }),
+      admin: { id: admin.id, email: admin.email, full_name: admin.full_name, role: admin.role },
+    });
+  } catch (e) {
+    console.error('/admin-login error:', e.message);
+    res.status(500).json({ error: e.message });
+  }
 });
 
 function sanitize(u) {

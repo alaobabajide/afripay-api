@@ -154,8 +154,33 @@ async function migrate() {
     console.log('Seeded default programs');
   }
 
+  // Seed first admin user if ADMIN_EMAIL and ADMIN_PASSWORD are set
+  if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
+    const { v4: uuid } = require('uuid');
+    const bcrypt = require('bcryptjs');
+    const { rows: admins } = await pool.query(`SELECT COUNT(*) FROM admin_users`);
+    if (admins[0].count === '0') {
+      const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
+      await pool.query(
+        `INSERT INTO admin_users (id, email, full_name, password_hash, role)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [uuid(), process.env.ADMIN_EMAIL.toLowerCase(), 'AfriPay Admin', hash, 'superadmin']
+      );
+      console.log('Seeded admin user:', process.env.ADMIN_EMAIL);
+    }
+  }
+
   console.log('Database migration complete');
 }
+
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  console.error(err.message || err);
+  res.status(500).json({ error: err.message || 'Internal server error' });
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason);
+});
 
 const PORT = process.env.PORT || 4000;
 migrate()
